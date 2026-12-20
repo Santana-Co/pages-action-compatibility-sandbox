@@ -1,0 +1,112 @@
+name: Pages action matrix case
+run-name: ${{ inputs.combination }} / ${{ inputs.mode }}
+on:
+  workflow_dispatch:
+    inputs:
+      combination:
+        type: choice
+        required: true
+        options: [baseline, upload-v5, deploy-v5, combined]
+      mode:
+        type: choice
+        required: true
+        options: [release, rollback]
+
+permissions:
+  contents: read
+concurrency:
+  group: pages-action-compatibility-sandbox
+  cancel-in-progress: false
+
+env:
+  MODE: ${{ inputs.mode }}
+  COMBINATION: ${{ inputs.combination }}
+  APPROVED_SHA256: ${{ inputs.mode == 'release' && '4a211c7f49c3d925ff315a0e29e930a8aa296da5a6f62c1f1db8a74cfead6f88' || '75f6d3ee7af4efde872fce3583f98e0e52ba4a69738b8d70855ca0484ea02790' }}
+
+jobs:
+  build:
+    if: github.repository == 'Santana-Co/pages-action-compatibility-sandbox' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 24
+      - name: Guard sandbox target and verify synthetic manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = Santana-Co/pages-action-compatibility-sandbox
+          test "$GITHUB_REF" = refs/heads/main
+          case "$MODE" in release|rollback) ;; *) exit 1 ;; esac
+          case "$COMBINATION" in baseline|upload-v5|deploy-v5|combined) ;; *) exit 1 ;; esac
+          gh api "repos/$GITHUB_REPOSITORY/pages" | jq -e '.build_type == "workflow" and .html_url == "https://santana-co.github.io/pages-action-compatibility-sandbox/"'
+          node --version
+          node -e 'if (Number(process.versions.node.split(".")[0]) !== 24) process.exit(1)'
+          python3 fixture.py build "$MODE" "$APPROVED_SHA256" "$RUNNER_TEMP/site"
+      - name: Upload Pages artifact v4
+        if: inputs.combination == 'baseline' || inputs.combination == 'deploy-v5'
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
+        with:
+          path: ${{ runner.temp }}/site
+      - name: Upload Pages artifact v5
+        if: inputs.combination == 'upload-v5' || inputs.combination == 'combined'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        with:
+          path: ${{ runner.temp }}/site
+
+  verify_artifact:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Retrieve and verify actual uploaded artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name github-pages --dir "$RUNNER_TEMP/retrieved"
+          test -f "$RUNNER_TEMP/retrieved/artifact.tar"
+          test "$(find "$RUNNER_TEMP/retrieved" -type f | wc -l)" -eq 1
+          python3 fixture.py archive "$MODE" "$APPROVED_SHA256" "$RUNNER_TEMP/retrieved/artifact.tar"
+
+  deploy:
+    needs: [build, verify_artifact]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish_old.outputs.page_url || steps.publish_new.outputs.page_url }}
+    steps:
+      - name: Deploy Pages v4
+        if: inputs.combination == 'baseline' || inputs.combination == 'upload-v5'
+        id: publish_old
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+      - name: Deploy Pages v5
+        if: inputs.combination == 'deploy-v5' || inputs.combination == 'combined'
+        id: publish_new
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+
+  verify_live:
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify deployed public file bytes and rollback retention
+        run: python3 fixture.py live "$MODE" "$APPROVED_SHA256"
